@@ -1,0 +1,214 @@
+(define-non-fungible-token carbon-offset-nft uint)
+
+(define-data-var next-token-id uint u1)
+(define-data-var contract-owner principal tx-sender)
+
+(define-map token-uris uint (string-ascii 256))
+(define-map token-metadata uint {
+    project-name: (string-ascii 64),
+    organization: principal,
+    carbon-amount: uint,
+    verification-standard: (string-ascii 32),
+    project-location: (string-ascii 64),
+    vintage-year: uint,
+    registered-at: uint,
+    is-retired: bool,
+    retired-by: (optional principal),
+    retired-at: (optional uint)
+})
+
+(define-map verified-organizations principal bool)
+(define-map organization-profiles principal {
+    name: (string-ascii 64),
+    verified-at: uint,
+    total-credits-issued: uint
+})
+
+(define-map retirement-certificates principal (list 100 uint))
+(define-map user-retirement-totals principal uint)
+
+(define-constant ERR-NOT-AUTHORIZED (err u401))
+(define-constant ERR-NOT-FOUND (err u404))
+(define-constant ERR-INVALID-INPUT (err u400))
+(define-constant ERR-ALREADY-RETIRED (err u409))
+(define-constant ERR-NOT-VERIFIED-ORG (err u403))
+(define-constant ERR-TOKEN-NOT-OWNED (err u402))
+
+(define-public (set-contract-owner (new-owner principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (ok (var-set contract-owner new-owner))))
+
+(define-public (verify-organization (organization principal) (name (string-ascii 64)))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (map-set verified-organizations organization true)
+        (map-set organization-profiles organization {
+            name: name,
+            verified-at: stacks-block-height,
+            total-credits-issued: u0
+        })
+        (ok true)))
+
+(define-public (revoke-organization-verification (organization principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (map-delete verified-organizations organization)
+        (map-delete organization-profiles organization)
+        (ok true)))
+
+(define-public (register-carbon-offset 
+    (project-name (string-ascii 64))
+    (carbon-amount uint)
+    (verification-standard (string-ascii 32))
+    (project-location (string-ascii 64))
+    (vintage-year uint)
+    (token-uri (string-ascii 256)))
+    (let ((token-id (var-get next-token-id))
+          (organization tx-sender))
+        (asserts! (default-to false (map-get? verified-organizations organization)) ERR-NOT-VERIFIED-ORG)
+        (asserts! (> carbon-amount u0) ERR-INVALID-INPUT)
+        (asserts! (>= vintage-year u2000) ERR-INVALID-INPUT)
+        (asserts! (<= vintage-year u2030) ERR-INVALID-INPUT)
+        
+        (try! (nft-mint? carbon-offset-nft token-id organization))
+        
+        (map-set token-uris token-id token-uri)
+        (map-set token-metadata token-id {
+            project-name: project-name,
+            organization: organization,
+            carbon-amount: carbon-amount,
+            verification-standard: verification-standard,
+            project-location: project-location,
+            vintage-year: vintage-year,
+            registered-at: stacks-block-height,
+            is-retired: false,
+            retired-by: none,
+            retired-at: none
+        })
+        
+        (let ((current-profile (unwrap-panic (map-get? organization-profiles organization))))
+            (map-set organization-profiles organization 
+                (merge current-profile { 
+                    total-credits-issued: (+ (get total-credits-issued current-profile) carbon-amount) 
+                })))
+        
+        (var-set next-token-id (+ token-id u1))
+        (ok token-id)))
+
+(define-public (transfer-token (token-id uint) (sender principal) (recipient principal))
+    (let ((token-owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND))
+          (metadata (unwrap! (map-get? token-metadata token-id) ERR-NOT-FOUND)))
+        (asserts! (is-eq tx-sender sender) ERR-NOT-AUTHORIZED)
+        (asserts! (is-eq sender token-owner) ERR-TOKEN-NOT-OWNED)
+        (asserts! (not (get is-retired metadata)) ERR-ALREADY-RETIRED)
+        
+        (try! (nft-transfer? carbon-offset-nft token-id sender recipient))
+        (ok true)))
+
+(define-public (retire-carbon-offset (token-id uint))
+    (let ((token-owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND))
+          (metadata (unwrap! (map-get? token-metadata token-id) ERR-NOT-FOUND)))
+        (asserts! (is-eq tx-sender token-owner) ERR-TOKEN-NOT-OWNED)
+        (asserts! (not (get is-retired metadata)) ERR-ALREADY-RETIRED)
+        
+        (map-set token-metadata token-id 
+            (merge metadata {
+                is-retired: true,
+                retired-by: (some tx-sender),
+                retired-at: (some stacks-block-height)
+            }))
+        
+        (let ((current-certificates (default-to (list) (map-get? retirement-certificates tx-sender)))
+              (current-total (default-to u0 (map-get? user-retirement-totals tx-sender)))
+              (carbon-amount (get carbon-amount metadata)))
+            (map-set retirement-certificates tx-sender 
+                (match (as-max-len? (append current-certificates token-id) u100)
+                    some-list some-list
+                    current-certificates))
+            (map-set user-retirement-totals tx-sender (+ current-total carbon-amount)))
+        
+        (ok true)))
+
+(define-public (batch-retire-offsets (token-ids (list 10 uint)))
+    (fold retire-single-token token-ids (ok (list))))
+
+(define-private (retire-single-token (token-id uint) (prev-result (response (list 10 uint) uint)))
+    (match prev-result
+        ok-list (match (retire-carbon-offset token-id)
+            ok-val (ok (unwrap-panic (as-max-len? (append ok-list token-id) u10)))
+            err-val (err err-val))
+        err-val (err err-val)))
+
+(define-read-only (get-token-metadata (token-id uint))
+    (map-get? token-metadata token-id))
+
+(define-read-only (get-token-uri (token-id uint))
+    (map-get? token-uris token-id))
+
+(define-read-only (get-last-token-id)
+    (- (var-get next-token-id) u1))
+
+(define-read-only (get-owner (token-id uint))
+    (nft-get-owner? carbon-offset-nft token-id))
+
+(define-read-only (is-organization-verified (organization principal))
+    (default-to false (map-get? verified-organizations organization)))
+
+(define-read-only (get-organization-profile (organization principal))
+    (map-get? organization-profiles organization))
+
+(define-read-only (get-retirement-certificates (user principal))
+    (default-to (list) (map-get? retirement-certificates user)))
+
+(define-read-only (get-user-retirement-total (user principal))
+    (default-to u0 (map-get? user-retirement-totals user)))
+
+(define-read-only (is-token-retired (token-id uint))
+    (match (map-get? token-metadata token-id)
+        some-metadata (get is-retired some-metadata)
+        false))
+
+(define-read-only (get-tokens-by-organization (organization principal))
+    (let ((last-id (var-get next-token-id)))
+        (filter-tokens-by-org organization (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20))))
+
+(define-private (filter-tokens-by-org (target-org principal) (token-ids (list 20 uint)))
+    (filter is-token-by-org token-ids))
+
+(define-private (is-token-by-org (token-id uint))
+    (match (map-get? token-metadata token-id)
+        some-metadata (is-eq (get organization some-metadata) tx-sender)
+        false))
+
+(define-read-only (get-active-tokens-count)
+    (let ((last-id (var-get next-token-id)))
+        (fold count-active-tokens (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) u0)))
+
+(define-private (count-active-tokens (token-id uint) (acc uint))
+    (if (and (<= token-id (var-get next-token-id)) 
+             (match (map-get? token-metadata token-id)
+                 some-metadata (not (get is-retired some-metadata))
+                 false))
+        (+ acc u1)
+        acc))
+
+(define-read-only (get-total-carbon-retired)
+    (fold sum-retired-tokens (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) u0))
+
+(define-private (sum-retired-tokens (token-id uint) (acc uint))
+    (if (<= token-id (var-get next-token-id))
+        (match (map-get? token-metadata token-id)
+            some-metadata (if (get is-retired some-metadata)
+                            (+ acc (get carbon-amount some-metadata))
+                            acc)
+            acc)
+        acc))
+
+(define-read-only (get-contract-stats)
+    {
+        total-tokens: (var-get next-token-id),
+        active-tokens: (get-active-tokens-count),
+        total-carbon-retired: (get-total-carbon-retired),
+        contract-owner: (var-get contract-owner)
+    })
