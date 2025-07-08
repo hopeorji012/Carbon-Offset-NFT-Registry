@@ -1,3 +1,8 @@
+(define-constant ERR-LISTING-NOT-FOUND (err u405))
+(define-constant ERR-INSUFFICIENT-PAYMENT (err u406))
+(define-constant ERR-LISTING-INACTIVE (err u407))
+(define-constant ERR-ESCROW-NOT-FOUND (err u408))
+
 (define-non-fungible-token carbon-offset-nft uint)
 
 (define-data-var next-token-id uint u1)
@@ -212,3 +217,71 @@
         total-carbon-retired: (get-total-carbon-retired),
         contract-owner: (var-get contract-owner)
     })
+
+(define-map marketplace-listings uint {
+    seller: principal,
+    price: uint,
+    listed-at: uint,
+    is-active: bool
+})
+
+(define-map marketplace-escrow uint {
+    buyer: principal,
+    amount: uint,
+    created-at: uint
+})
+
+
+(define-public (list-token-for-sale (token-id uint) (price uint))
+    (let ((token-owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND))
+          (metadata (unwrap! (map-get? token-metadata token-id) ERR-NOT-FOUND)))
+        (asserts! (is-eq tx-sender token-owner) ERR-TOKEN-NOT-OWNED)
+        (asserts! (not (get is-retired metadata)) ERR-ALREADY-RETIRED)
+        (asserts! (> price u0) ERR-INVALID-INPUT)
+        
+        (map-set marketplace-listings token-id {
+            seller: tx-sender,
+            price: price,
+            listed-at: stacks-block-height,
+            is-active: true
+        })
+        (ok true)))
+
+(define-public (purchase-token (token-id uint))
+    (let ((listing (unwrap! (map-get? marketplace-listings token-id) ERR-LISTING-NOT-FOUND))
+          (token-owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND)))
+        (asserts! (get is-active listing) ERR-LISTING-INACTIVE)
+        (asserts! (is-eq (get seller listing) token-owner) ERR-TOKEN-NOT-OWNED)
+        
+        (try! (stx-transfer? (get price listing) tx-sender (get seller listing)))
+        (try! (nft-transfer? carbon-offset-nft token-id token-owner tx-sender))
+        
+        (map-set marketplace-listings token-id 
+            (merge listing { is-active: false }))
+        (ok true)))
+
+(define-public (cancel-listing (token-id uint))
+    (let ((listing (unwrap! (map-get? marketplace-listings token-id) ERR-LISTING-NOT-FOUND))
+          (token-owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND)))
+        (asserts! (is-eq tx-sender token-owner) ERR-TOKEN-NOT-OWNED)
+        (asserts! (is-eq (get seller listing) token-owner) ERR-TOKEN-NOT-OWNED)
+        (asserts! (get is-active listing) ERR-LISTING-INACTIVE)
+        
+        (map-set marketplace-listings token-id 
+            (merge listing { is-active: false }))
+        (ok true)))
+
+(define-read-only (get-marketplace-listing (token-id uint))
+    (map-get? marketplace-listings token-id))
+
+(define-read-only (is-token-listed (token-id uint))
+    (match (map-get? marketplace-listings token-id)
+        some-listing (get is-active some-listing)
+        false))
+
+(define-read-only (get-token-price (token-id uint))
+    (match (map-get? marketplace-listings token-id)
+        some-listing (if (get is-active some-listing) 
+                        (some (get price some-listing))
+                        none)
+        none))
