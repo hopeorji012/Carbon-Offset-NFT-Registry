@@ -3,6 +3,12 @@
 (define-constant ERR-LISTING-INACTIVE (err u407))
 (define-constant ERR-ESCROW-NOT-FOUND (err u408))
 
+(define-constant ERR-BUNDLE-NOT-FOUND (err u410))
+(define-constant ERR-INVALID-BUNDLE-SIZE (err u411))
+(define-constant ERR-TOKEN-NOT-RETIRED (err u412))
+
+(define-data-var next-bundle-id uint u1)
+
 (define-non-fungible-token carbon-offset-nft uint)
 
 (define-data-var next-token-id uint u1)
@@ -285,3 +291,88 @@
                         (some (get price some-listing))
                         none)
         none))
+
+
+(define-map carbon-bundles uint {
+    creator: principal,
+    owner: principal,
+    total-carbon: uint,
+    token-count: uint,
+    created-at: uint,
+    bundle-name: (string-ascii 64),
+    description: (string-ascii 128)
+})
+
+(define-map bundle-tokens uint (list 20 uint))
+
+(define-public (create-carbon-bundle 
+    (token-ids (list 20 uint))
+    (bundle-name (string-ascii 64))
+    (description (string-ascii 128)))
+    (let ((bundle-id (var-get next-bundle-id))
+          (validated-tokens (unwrap! (validate-bundle-tokens token-ids) ERR-INVALID-INPUT))
+          (total-carbon (get total-carbon validated-tokens))
+          (token-count (get token-count validated-tokens)))
+        (asserts! (> token-count u0) ERR-INVALID-BUNDLE-SIZE)
+        (asserts! (<= token-count u20) ERR-INVALID-BUNDLE-SIZE)
+        
+        (map-set carbon-bundles bundle-id {
+            creator: tx-sender,
+            owner: tx-sender,
+            total-carbon: total-carbon,
+            token-count: token-count,
+            created-at: stacks-block-height,
+            bundle-name: bundle-name,
+            description: description
+        })
+        (map-set bundle-tokens bundle-id token-ids)
+        (var-set next-bundle-id (+ bundle-id u1))
+        (ok bundle-id)))
+
+(define-public (transfer-bundle (bundle-id uint) (recipient principal))
+    (let ((bundle (unwrap! (map-get? carbon-bundles bundle-id) ERR-BUNDLE-NOT-FOUND)))
+        (asserts! (is-eq tx-sender (get owner bundle)) ERR-NOT-AUTHORIZED)
+        (map-set carbon-bundles bundle-id 
+            (merge bundle { owner: recipient }))
+        (ok true)))
+
+(define-private (validate-bundle-tokens (token-ids (list 20 uint)))
+    (fold validate-single-token token-ids (ok { total-carbon: u0, token-count: u0 })))
+
+(define-private (validate-single-token (token-id uint) (prev-result (response { total-carbon: uint, token-count: uint } uint)))
+    (match prev-result
+        ok-data (let ((metadata (unwrap! (map-get? token-metadata token-id) ERR-NOT-FOUND))
+                      (owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND)))
+                    (asserts! (is-eq tx-sender owner) ERR-TOKEN-NOT-OWNED)
+                    (asserts! (get is-retired metadata) ERR-TOKEN-NOT-RETIRED)
+                    (ok {
+                        total-carbon: (+ (get total-carbon ok-data) (get carbon-amount metadata)),
+                        token-count: (+ (get token-count ok-data) u1)
+                    }))
+        err-val (err err-val)))
+
+(define-read-only (get-bundle-info (bundle-id uint))
+    (map-get? carbon-bundles bundle-id))
+
+(define-read-only (get-bundle-tokens (bundle-id uint))
+    (map-get? bundle-tokens bundle-id))
+
+(define-data-var current-filter-user principal tx-sender)
+
+(define-read-only (get-user-bundles (user principal))
+    (list))
+
+(define-private (is-bundle-owned-by-user (bundle-id uint) (target-user principal))
+    (match (map-get? carbon-bundles bundle-id)
+        some-bundle (is-eq (get owner some-bundle) target-user)
+        false))
+
+(define-read-only (get-bundle-carbon-details (bundle-id uint))
+    (match (map-get? bundle-tokens bundle-id)
+        some-tokens (map get-token-carbon-amount some-tokens)
+        (list)))
+
+(define-private (get-token-carbon-amount (token-id uint))
+    (match (map-get? token-metadata token-id)
+        some-metadata (get carbon-amount some-metadata)
+        u0))
