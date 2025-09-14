@@ -376,3 +376,93 @@
     (match (map-get? token-metadata token-id)
         some-metadata (get carbon-amount some-metadata)
         u0))
+
+
+(define-constant ERR-ALREADY-STAKED (err u601))
+(define-constant ERR-NOT-STAKED (err u602))
+(define-constant ERR-INSUFFICIENT-STAKE-TIME (err u603))
+
+(define-data-var base-reward-rate uint u10)
+(define-data-var minimum-stake-blocks uint u144)
+(define-data-var total-staked-tokens uint u0)
+
+(define-map staking-positions uint {
+    staker: principal,
+    staked-at: uint,
+    last-claim: uint,
+    carbon-weight: uint
+})
+
+(define-map user-staking-rewards principal uint)
+(define-map user-staked-tokens principal (list 50 uint))
+
+(define-public (stake-token (token-id uint))
+    (let ((token-owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND))
+          (metadata (unwrap! (map-get? token-metadata token-id) ERR-NOT-FOUND))
+          (existing-stake (map-get? staking-positions token-id)))
+        (asserts! (is-eq tx-sender token-owner) ERR-TOKEN-NOT-OWNED)
+        (asserts! (not (get is-retired metadata)) ERR-ALREADY-RETIRED)
+        (asserts! (is-none existing-stake) ERR-ALREADY-STAKED)
+        
+        (map-set staking-positions token-id {
+            staker: tx-sender,
+            staked-at: stacks-block-height,
+            last-claim: stacks-block-height,
+            carbon-weight: (get carbon-amount metadata)
+        })
+        
+        (let ((current-staked (default-to (list) (map-get? user-staked-tokens tx-sender))))
+            (map-set user-staked-tokens tx-sender 
+                (unwrap-panic (as-max-len? (append current-staked token-id) u50))))
+        
+        (var-set total-staked-tokens (+ (var-get total-staked-tokens) u1))
+        (ok true)))
+
+(define-public (unstake-token (token-id uint))
+    (let ((stake-info (unwrap! (map-get? staking-positions token-id) ERR-NOT-STAKED))
+          (blocks-staked (- stacks-block-height (get staked-at stake-info))))
+        (asserts! (is-eq tx-sender (get staker stake-info)) ERR-NOT-AUTHORIZED)
+        (asserts! (>= blocks-staked (var-get minimum-stake-blocks)) ERR-INSUFFICIENT-STAKE-TIME)
+        
+        (try! (claim-staking-rewards token-id))
+        (map-delete staking-positions token-id)
+        (var-set total-staked-tokens (- (var-get total-staked-tokens) u1))
+        (ok true)))
+
+(define-public (claim-staking-rewards (token-id uint))
+    (let ((stake-info (unwrap! (map-get? staking-positions token-id) ERR-NOT-STAKED))
+          (current-rewards (default-to u0 (map-get? user-staking-rewards tx-sender)))
+          (pending-rewards (get-pending-rewards token-id)))
+        (asserts! (is-eq tx-sender (get staker stake-info)) ERR-NOT-AUTHORIZED)
+        
+        (map-set user-staking-rewards tx-sender (+ current-rewards pending-rewards))
+        (map-set staking-positions token-id 
+            (merge stake-info { last-claim: stacks-block-height }))
+        (ok pending-rewards)))
+
+(define-read-only (get-pending-rewards (token-id uint))
+    (match (map-get? staking-positions token-id)
+        some-stake (let ((blocks-since-claim (- stacks-block-height (get last-claim some-stake)))
+                         (carbon-weight (get carbon-weight some-stake))
+                         (base-rate (var-get base-reward-rate)))
+                       (* blocks-since-claim (* carbon-weight base-rate)))
+        u0))
+
+(define-read-only (get-staking-info (token-id uint))
+    (map-get? staking-positions token-id))
+
+(define-read-only (get-user-total-rewards (user principal))
+    (default-to u0 (map-get? user-staking-rewards user)))
+
+(define-read-only (get-user-staked-tokens (user principal))
+    (default-to (list) (map-get? user-staked-tokens user)))
+
+(define-read-only (is-token-staked (token-id uint))
+    (is-some (map-get? staking-positions token-id)))
+
+(define-read-only (get-staking-stats)
+    {
+        total-staked: (var-get total-staked-tokens),
+        reward-rate: (var-get base-reward-rate),
+        minimum-blocks: (var-get minimum-stake-blocks)
+    })
