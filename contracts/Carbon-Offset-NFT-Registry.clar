@@ -7,6 +7,11 @@
 (define-constant ERR-INVALID-BUNDLE-SIZE (err u411))
 (define-constant ERR-TOKEN-NOT-RETIRED (err u412))
 
+(define-constant ERR-LEASE-ACTIVE (err u701))
+(define-constant ERR-LEASE-NOT-FOUND (err u702))
+(define-constant ERR-LEASE-EXPIRED (err u703))
+(define-constant ERR-INVALID-DURATION (err u704))
+
 (define-data-var next-bundle-id uint u1)
 
 (define-non-fungible-token carbon-offset-nft uint)
@@ -466,3 +471,75 @@
         reward-rate: (var-get base-reward-rate),
         minimum-blocks: (var-get minimum-stake-blocks)
     })
+
+
+(define-map carbon-leases uint {
+    lessor: principal,
+    lessee: principal,
+    token-id: uint,
+    rate-per-block: uint,
+    start-block: uint,
+    end-block: uint,
+    total-paid: uint,
+    is-active: bool
+})
+
+(define-data-var next-lease-id uint u1)
+(define-map active-token-leases uint uint)
+(define-map user-lease-earnings principal uint)
+
+(define-public (create-lease (token-id uint) (rate-per-block uint) (duration-blocks uint))
+    (let ((owner (unwrap! (nft-get-owner? carbon-offset-nft token-id) ERR-NOT-FOUND))
+          (metadata (unwrap! (map-get? token-metadata token-id) ERR-NOT-FOUND))
+          (lease-id (var-get next-lease-id)))
+        (asserts! (is-eq tx-sender owner) ERR-TOKEN-NOT-OWNED)
+        (asserts! (not (get is-retired metadata)) ERR-ALREADY-RETIRED)
+        (asserts! (is-none (map-get? active-token-leases token-id)) ERR-LEASE-ACTIVE)
+        (asserts! (> duration-blocks u0) ERR-INVALID-DURATION)
+        (asserts! (<= duration-blocks u52560) ERR-INVALID-DURATION)
+        (asserts! (> rate-per-block u0) ERR-INVALID-INPUT)
+        
+        (map-set carbon-leases lease-id {
+            lessor: tx-sender,
+            lessee: tx-sender,
+            token-id: token-id,
+            rate-per-block: rate-per-block,
+            start-block: u0,
+            end-block: u0,
+            total-paid: u0,
+            is-active: false
+        })
+        (map-set active-token-leases token-id lease-id)
+        (var-set next-lease-id (+ lease-id u1))
+        (ok lease-id)))
+
+(define-public (accept-lease (lease-id uint) (duration-blocks uint))
+    (let ((lease (unwrap! (map-get? carbon-leases lease-id) ERR-LEASE-NOT-FOUND))
+          (total-cost (* (get rate-per-block lease) duration-blocks)))
+        (asserts! (not (get is-active lease)) ERR-LEASE-ACTIVE)
+        (asserts! (> duration-blocks u0) ERR-INVALID-DURATION)
+        
+        (try! (stx-transfer? total-cost tx-sender (get lessor lease)))
+        (map-set carbon-leases lease-id (merge lease {
+            lessee: tx-sender,
+            start-block: stacks-block-height,
+            end-block: (+ stacks-block-height duration-blocks),
+            total-paid: total-cost,
+            is-active: true
+        }))
+        (let ((current-earnings (default-to u0 (map-get? user-lease-earnings (get lessor lease)))))
+            (map-set user-lease-earnings (get lessor lease) (+ current-earnings total-cost)))
+        (ok true)))
+
+(define-public (end-lease (lease-id uint))
+    (let ((lease (unwrap! (map-get? carbon-leases lease-id) ERR-LEASE-NOT-FOUND)))
+        (asserts! (or (is-eq tx-sender (get lessor lease)) (>= stacks-block-height (get end-block lease))) ERR-NOT-AUTHORIZED)
+        (map-set carbon-leases lease-id (merge lease { is-active: false }))
+        (map-delete active-token-leases (get token-id lease))
+        (ok true)))
+
+(define-read-only (get-lease-info (lease-id uint))
+    (map-get? carbon-leases lease-id))
+
+(define-read-only (get-user-lease-earnings (user principal))
+    (default-to u0 (map-get? user-lease-earnings user)))
